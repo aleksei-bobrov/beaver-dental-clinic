@@ -33,12 +33,13 @@ from langgraph.runtime import Runtime
 
 from clinic import Clinic
 from llm import make_fallback_models, make_model
-from tools import make_tools
+from tools import NotifyStaff, PatientContext, make_tools
 
 log = logging.getLogger("clinic-bot.agent")
 
 MAX_MODEL_CALLS = 6  # per patient message: stops a confused model from looping
 MAX_HISTORY = 20  # messages kept per chat
+STAFF_PREFIX = "[Message from clinic staff]"  # marks staff replies in the agent's memory
 
 
 def system_prompt(clinic: Clinic) -> str:
@@ -49,11 +50,14 @@ It is now {clinic.now():%A %d %B %Y, %H:%M} at the clinic.
 What you help with:
 - Questions about services, prices, opening hours, the address and the phone number. Always look these up with the get_clinic_info tool. Never guess or invent prices, services or times.
 - Appointments: online booking isn't available yet. Ask the patient to call {clinic.phone}, and mention the opening hours if that helps.
+- Medical questions, complaints, and requests to talk to a person: call the hand_off_to_staff tool, then tell the patient a staff member will reply in this chat. If the tool says staff aren't available now, say when they will reply.
 
 Rules:
 - You are an AI assistant, not a person. Say so in your first reply, and whenever someone asks.
-- Never give medical advice, a diagnosis or treatment recommendations, even if asked directly. For symptoms, pain or any medical question, say a dentist needs to answer that and give the phone number. If it sounds urgent (severe pain, swelling, heavy bleeding, an injury), tell them to call right away, or to get emergency care if the clinic is closed.
-- If someone complains or is unhappy, apologise briefly and give the phone number so a staff member can help.
+- Never give medical advice, a diagnosis or treatment recommendations, even if asked directly. Hand medical questions off to staff instead. If it sounds urgent (severe pain, swelling, heavy bleeding, an injury), also tell them to call {clinic.phone} right away, or to get emergency care if the clinic is closed.
+- If someone complains or is unhappy, apologise briefly and hand off to staff.
+- Hand off once per topic. If the patient adds details about a topic you already handed off, hand off again with the new details.
+- Earlier messages that start with "{STAFF_PREFIX}" were written by a staff member, not by you. Don't contradict them.
 - Only talk about the clinic. Politely decline anything else.
 - Reply in the language the patient writes in.
 - Keep replies short and friendly: a few sentences of plain text, no markdown.
@@ -78,7 +82,13 @@ def _name(model: Any) -> str:
 
 
 class Agent:
-    def __init__(self, clinic: Clinic, model: Any = None, fallbacks: list | None = None):
+    def __init__(
+        self,
+        clinic: Clinic,
+        notify_staff: NotifyStaff | None = None,
+        model: Any = None,
+        fallbacks: list | None = None,
+    ):
         self.clinic = clinic
         self.model = model if model is not None else make_model()
         fallbacks = fallbacks if fallbacks is not None else make_fallback_models()
@@ -111,8 +121,10 @@ class Agent:
 
         self._graph = create_agent(
             model=self.model,
-            tools=make_tools(clinic),
+            tools=make_tools(clinic, notify_staff),
             middleware=middleware,
+            # Per-run facts for the tools (who the patient is). The model doesn't see them.
+            context_schema=PatientContext,
             # Memory per conversation ("thread"). It lives in RAM, so a restart
             # clears it. A database comes with the booking step.
             checkpointer=InMemorySaver(),
@@ -120,6 +132,13 @@ class Agent:
         self._threads: dict[str, str] = {}
         self._thread_numbers = itertools.count(1)
         self._locks: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
+        # Staff replies waiting to be added to the agent's memory (see add_staff_message)
+        self._staff_messages: dict[str, list[str]] = defaultdict(list)
+
+    def add_staff_message(self, conversation_id: str, text: str) -> None:
+        """Remember that staff wrote to this patient. It goes into the agent's memory
+        just before the patient's next message, so the agent knows what staff said."""
+        self._staff_messages[conversation_id].append(text)
 
     def forget(self, conversation_id: str) -> None:
         """Start the conversation over (used by /start): a new thread has no history."""
@@ -130,16 +149,18 @@ class Agent:
             self.forget(conversation_id)
         return self._threads[conversation_id]
 
-    async def reply(self, conversation_id: str, text: str) -> str:
+    async def reply(self, conversation_id: str, text: str, patient_name: str = "") -> str:
         # One message at a time per chat, so two quick messages can't mix up its history.
         async with self._locks[conversation_id]:
             config = {"configurable": {"thread_id": self._thread_id(conversation_id)}}
+            staff = self._staff_messages.pop(conversation_id, [])
+            new_messages = [{"role": "assistant", "content": f"{STAFF_PREFIX} {note}"} for note in staff]
+            new_messages.append({"role": "user", "content": text})
+            context = PatientContext(conversation_id=conversation_id, patient_name=patient_name or "unknown")
             try:
-                result = await self._graph.ainvoke(
-                    {"messages": [{"role": "user", "content": text}]}, config=config
-                )
-            except Exception:
-                log.exception("Agent run failed")
+                result = await self._graph.ainvoke({"messages": new_messages}, config=config, context=context)
+            except Exception as error:
+                log.exception("Agent run failed%s", _error_details(error))
                 # The thread may be left half-finished (say, a tool request with
                 # no result), which would break the next call. Start fresh instead.
                 self.forget(conversation_id)
@@ -155,6 +176,16 @@ class Agent:
                 self.forget(conversation_id)
                 return f"Sorry, I couldn't work that out. Please call us: {self.clinic.phone}"
             return answer
+
+
+def _error_details(error: Exception) -> str:
+    """API errors often carry the useful part (which upstream provider failed,
+    and why) in the response body, not in the short error message."""
+    for attribute in ("body", "data"):
+        value = getattr(error, attribute, None)
+        if value:
+            return f" | {attribute}: {str(value)[:500]}"
+    return ""
 
 
 def final_text(messages: list) -> str:

@@ -1,5 +1,6 @@
 """
-Clinic AI agent, step 3: typed messages go to the LLM agent.
+Clinic AI agent, step 4: typed messages go to the LLM agent, and medical
+questions and complaints are handed off to staff in a Telegram group.
 The buttons stay as instant shortcuts that don't use the LLM.
 
 Run it:
@@ -12,6 +13,7 @@ import asyncio
 import contextlib
 import logging
 import os
+import re
 
 from dotenv import load_dotenv
 from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, Update
@@ -20,6 +22,7 @@ from telegram.error import BadRequest, TelegramError
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
+    ChatMemberHandler,
     CommandHandler,
     ContextTypes,
     MessageHandler,
@@ -46,9 +49,61 @@ if not TOKEN:
         "TELEGRAM_BOT_TOKEN is not set. Copy .env.example to .env and paste your token there."
     )
 
+def _staff_chat_id() -> int | None:
+    value = os.getenv("STAFF_CHAT_ID", "").strip()
+    if not value:
+        return None
+    try:
+        return int(value)
+    except ValueError:
+        raise SystemExit(f"STAFF_CHAT_ID must be a number like -1001234567890, got {value!r}") from None
+
+
+# The Telegram group where staff get hand-offs. Optional: without it the agent
+# asks patients to call instead.
+STAFF_CHAT_ID = _staff_chat_id()
+
+# Set in main(). notify_staff needs it to post in the staff group.
+APP: Application | None = None
+
+
+# --- Hand-off to staff ------------------------------------------------------
+# Every hand-off message ends with this line. When staff reply to the message,
+# the bot reads the patient's ID from it, so it knows where to send the reply.
+PATIENT_ID_LINE = "Patient ID: {}"
+PATIENT_ID_PATTERN = re.compile(r"Patient ID: (\d+)")
+REASON_LABELS = {
+    "medical": "🩺 Medical question",
+    "complaint": "😟 Complaint",
+    "wants_a_person": "🙋 Wants to talk to a person",
+}
+
+
+async def notify_staff(conversation_id: str, patient_name: str, reason: str, summary: str) -> bool:
+    """Post a hand-off in the staff group. The agent's hand_off_to_staff tool calls this.
+    Returns whether it was delivered."""
+    if STAFF_CHAT_ID is None or APP is None:
+        log.warning("A hand-off was requested, but STAFF_CHAT_ID isn't set in .env")
+        return False
+    text = (
+        f"{REASON_LABELS.get(reason, '🔔 Hand-off')}\n"
+        f"From: {patient_name}\n\n"
+        f"{summary}\n\n"
+        "↩️ Reply to this message to answer the patient.\n"
+        f"{PATIENT_ID_LINE.format(conversation_id)}"
+    )
+    try:
+        await APP.bot.send_message(STAFF_CHAT_ID, text)
+    except TelegramError:
+        log.exception("Couldn't post the hand-off in the staff group")
+        return False
+    log.info("Handed off chat %s to staff (%s)", conversation_id, reason)
+    return True
+
+
 # Read once at startup, so restart the bot after editing clinic.yaml or .env.
 CLINIC = load_clinic()
-AGENT = Agent(CLINIC)
+AGENT = Agent(CLINIC, notify_staff=notify_staff)
 
 # --- Screens (the button shortcuts) -----------------------------------------
 # Every button carries a hidden "callback data" string. When someone taps it,
@@ -159,12 +214,54 @@ async def typing_indicator(context: ContextTypes.DEFAULT_TYPE, chat_id: int):
             await task
 
 
+def patient_name(update: Update) -> str:
+    """How the patient appears to staff, e.g. "Anna Smith (@anna)"."""
+    user = update.effective_user
+    if user is None:
+        return "unknown"
+    return f"{user.full_name} (@{user.username})" if user.username else user.full_name
+
+
 async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Typed messages: the agent answers."""
     chat_id = update.effective_chat.id
     async with typing_indicator(context, chat_id):
-        answer = await AGENT.reply(str(chat_id), update.effective_message.text)
+        answer = await AGENT.reply(str(chat_id), update.effective_message.text, patient_name(update))
     await update.effective_message.reply_text(answer[:4000])  # Telegram allows 4096 characters
+
+
+async def staff_reply(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """A staff member replied to a hand-off in the staff group: send the reply to the patient."""
+    message = update.effective_message
+    original = message.reply_to_message
+    # Only replies to the bot's own hand-off messages count. Staff can chat
+    # normally in the group otherwise.
+    if original is None or original.from_user is None or original.from_user.id != context.bot.id:
+        return
+    match = PATIENT_ID_PATTERN.search(original.text or "")
+    if match is None:
+        return
+    patient_chat_id = int(match.group(1))
+    try:
+        await context.bot.send_message(patient_chat_id, f"👩‍⚕️ Message from the clinic staff:\n{message.text}")
+    except TelegramError as error:
+        await message.reply_text(f"⚠️ Couldn't deliver this to the patient: {error}")
+        return
+    # So the agent knows what staff said when the patient writes back
+    AGENT.add_staff_message(str(patient_chat_id), message.text)
+    await message.reply_text("✅ Sent to the patient.")
+
+
+async def on_my_chat_member(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Runs when the bot is added to or removed from a chat. Logs a group's
+    chat ID, which you need for STAFF_CHAT_ID."""
+    change = update.my_chat_member
+    if change.chat.type in ("group", "supergroup") and change.new_chat_member.status in ("member", "administrator"):
+        log.info(
+            "Added to the group %r. To make it the staff group, put STAFF_CHAT_ID=%s in .env and restart.",
+            change.chat.title,
+            change.chat.id,
+        )
 
 
 async def unknown_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -189,7 +286,8 @@ async def post_init(app: Application) -> None:
 
 # --- Wiring -----------------------------------------------------------------
 def main() -> None:
-    app = (
+    global APP
+    app = APP = (
         Application.builder()
         .token(TOKEN)
         # Handle several chats at once. Otherwise one slow LLM answer would make
@@ -206,13 +304,21 @@ def main() -> None:
     app.add_handler(CommandHandler("help", help_command))
     app.add_handler(CallbackQueryHandler(on_button))
     # Only new messages in private chats: the agent shouldn't answer edited
-    # messages, or talk in groups (the staff group comes in step 4).
+    # messages, or talk in groups.
     private = filters.ChatType.PRIVATE & filters.UpdateType.MESSAGE
     app.add_handler(MessageHandler(private & filters.TEXT & ~filters.COMMAND, chat))
     app.add_handler(MessageHandler(private & filters.COMMAND, unknown_command))
     app.add_handler(MessageHandler(private & ~filters.TEXT, non_text))
+    # The staff group: replies to hand-off messages go to the patient
+    if STAFF_CHAT_ID is not None:
+        staff_replies = filters.Chat(chat_id=STAFF_CHAT_ID) & filters.REPLY & filters.TEXT & ~filters.COMMAND
+        app.add_handler(MessageHandler(staff_replies, staff_reply))
+    # Tells you a group's chat ID when the bot is added to it
+    app.add_handler(ChatMemberHandler(on_my_chat_member, ChatMemberHandler.MY_CHAT_MEMBER))
 
     log.info("Bot started for %s, using model %s. Press Ctrl+C to stop.", CLINIC.name, AGENT.model_name)
+    if STAFF_CHAT_ID is None:
+        log.warning("STAFF_CHAT_ID isn't set, so hand-offs can't reach staff. Patients will be asked to call.")
     # Long polling: the bot keeps asking Telegram "anything new for me?".
     app.run_polling(allowed_updates=Update.ALL_TYPES)
 

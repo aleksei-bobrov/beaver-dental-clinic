@@ -9,7 +9,7 @@ same code could later power a website or another messenger.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime, time
+from datetime import datetime, time, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -58,6 +58,20 @@ class Clinic:
             return False
         opens, closes = today
         return opens <= at.time() < closes
+
+    def next_opening(self, at: datetime | None = None) -> datetime | None:
+        """When the clinic next opens after `at`: later today, or on the next open day.
+        None if it's closed every day."""
+        at = (at or self.now()).astimezone(self.timezone)
+        for days_ahead in range(8):
+            day = (at + timedelta(days=days_ahead)).date()
+            slot = self.hours[DAYS[day.weekday()]]
+            if slot is None:
+                continue
+            opens = datetime.combine(day, slot[0], tzinfo=self.timezone)
+            if opens > at:
+                return opens
+        return None
 
     def format_price(self, price: float) -> str:
         amount = f"{price:,.0f}" if price == int(price) else f"{price:,.2f}"

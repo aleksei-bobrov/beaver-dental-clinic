@@ -7,19 +7,35 @@ model sees. So the docstring is written for the model: it's how the model
 decides when to use the tool and what to pass in.
 """
 
-from __future__ import annotations
-
 import json
-from typing import Literal
+import logging
+from dataclasses import dataclass
+from typing import Awaitable, Callable, Literal, Optional
 
-from langchain.tools import tool
+from langchain.tools import ToolRuntime, tool
 
 from clinic import DAY_NAMES, DAYS, Clinic
 
+log = logging.getLogger("clinic-bot.tools")
+
 Topic = Literal["services_and_prices", "opening_hours", "contacts"]
+Reason = Literal["medical", "complaint", "wants_a_person"]
+
+# Sends a hand-off to the staff: (conversation_id, patient_name, reason, summary) -> delivered?
+# The Telegram code provides it, so the tools don't need to know about Telegram.
+NotifyStaff = Callable[[str, str, str, str], Awaitable[bool]]
 
 
-def make_tools(clinic: Clinic) -> list:
+@dataclass
+class PatientContext:
+    """Facts about the current patient that tools need but the model doesn't see.
+    The agent passes this in with every run (LangChain calls it "runtime context")."""
+
+    conversation_id: str
+    patient_name: str
+
+
+def make_tools(clinic: Clinic, notify_staff: Optional[NotifyStaff] = None) -> list:
     """Build the tools for one clinic. Returns a list for create_agent."""
 
     @tool
@@ -35,7 +51,43 @@ def make_tools(clinic: Clinic) -> list:
         """
         return json.dumps(clinic_info(clinic, topic), ensure_ascii=False)
 
-    return [get_clinic_info]
+    @tool
+    async def hand_off_to_staff(reason: Reason, summary: str, runtime: ToolRuntime[PatientContext]) -> str:
+        """Pass the conversation to the clinic's staff, who will reply in this chat.
+        Use it when the patient asks a medical question (symptoms, pain, treatment,
+        medication), complains or is unhappy, or asks to talk to a person.
+
+        reason: medical, complaint or wants_a_person.
+        summary: one or two sentences in English telling the staff what the
+        patient needs. Include the key details the patient gave.
+        """
+        patient = runtime.context
+        delivered = False
+        if notify_staff is not None:
+            try:
+                delivered = await notify_staff(patient.conversation_id, patient.patient_name, reason, summary)
+            except Exception:
+                log.exception("Hand-off to staff failed")
+        return json.dumps(handoff_result(clinic, delivered), ensure_ascii=False)
+
+    return [get_clinic_info, hand_off_to_staff]
+
+
+def handoff_result(clinic: Clinic, delivered: bool) -> dict:
+    """What the model learns after a hand-off, so it can tell the patient what happens next."""
+    if not delivered:
+        return {
+            "status": "not_delivered",
+            "instruction": f"Staff couldn't be notified. Ask the patient to call {clinic.phone}.",
+        }
+    if clinic.is_open():
+        return {"status": "delivered", "staff_available_now": True}
+    next_open = clinic.next_opening()
+    return {
+        "status": "delivered",
+        "staff_available_now": False,
+        "staff_reply_expected_from": f"{next_open:%A %d %B, %H:%M}" if next_open else "the next working day",
+    }
 
 
 def clinic_info(clinic: Clinic, topic: str) -> dict:
