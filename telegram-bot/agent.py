@@ -32,6 +32,7 @@ from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.graph.message import REMOVE_ALL_MESSAGES
 from langgraph.runtime import Runtime
 
+from booking import BookingDesk
 from clinic import Clinic
 from llm import make_fallback_models, make_model
 from tools import NotifyStaff, PatientContext, make_tools
@@ -41,16 +42,26 @@ log = logging.getLogger("clinic-bot.agent")
 MAX_MODEL_CALLS = 6  # per patient message: stops a confused model from looping
 MAX_HISTORY = 20  # messages kept per chat
 STAFF_PREFIX = "[Message from clinic staff]"  # marks staff replies in the agent's memory
+BOOKING_PREFIX = "[Booking system]"  # marks what happened when the patient tapped a button
 
 
-def system_prompt(clinic: Clinic) -> str:
+def system_prompt(clinic: Clinic, booking: bool = True) -> str:
     """The instructions the model gets with every call."""
+    if booking:
+        appointments = (
+            "- Appointments: you can book them. Find out which service the patient wants (ask if unclear). "
+            "Use find_free_slots to get free times and offer a few of them. Never offer a time the tool didn't return. "
+            "When the patient picks one, call request_booking. The patient then gets Confirm and Cancel buttons, "
+            "and the appointment is only booked when they tap Confirm, so never say it's booked before that."
+        )
+    else:
+        appointments = f"- Appointments: online booking isn't available. Ask the patient to call {clinic.phone}."
     return f"""You are the AI assistant of {clinic.name}, a dental clinic. You chat with patients on Telegram.
 It is now {clinic.now():%A %d %B %Y, %H:%M} at the clinic.
 
 What you help with:
 - Questions about services, prices, opening hours, the address and the phone number. Always look these up with the get_clinic_info tool. Never guess or invent prices, services or times.
-- Appointments: online booking isn't available yet. Ask the patient to call {clinic.phone}, and mention the opening hours if that helps.
+{appointments}
 - Medical questions, complaints, and requests to talk to a person: call the hand_off_to_staff tool, then tell the patient a staff member will reply in this chat. If the tool says staff aren't available now, say when they will reply.
 
 Rules:
@@ -59,6 +70,7 @@ Rules:
 - If someone complains or is unhappy, apologise briefly and hand off to staff.
 - Hand off once per topic. If the patient adds details about a topic you already handed off, hand off again with the new details.
 - Earlier messages that start with "{STAFF_PREFIX}" were written by a staff member, not by you. Don't contradict them.
+- Earlier messages that start with "{BOOKING_PREFIX}" say what happened when the patient tapped a booking button. Trust them.
 - Only talk about the clinic. Politely decline anything else.
 - Reply in the language the patient writes in.
 - Keep replies short and friendly: a few sentences of plain text, no markdown.
@@ -95,10 +107,12 @@ class Agent:
         self,
         clinic: Clinic,
         notify_staff: NotifyStaff | None = None,
+        desk: BookingDesk | None = None,
         model: Any = None,
         fallbacks: list | None = None,
     ):
         self.clinic = clinic
+        booking = desk is not None
         self.model = model if model is not None else make_model()
         fallbacks = fallbacks if fallbacks is not None else make_fallback_models()
         self.model_name = _name(self.model)
@@ -108,7 +122,7 @@ class Agent:
         @dynamic_prompt
         def current_system_prompt(request: ModelRequest) -> str:
             # Rebuilt before every model call, so the date and time are always current.
-            return system_prompt(clinic)
+            return system_prompt(clinic, booking)
 
         @before_model
         def trim_history(state: AgentState, runtime: Runtime) -> dict[str, Any] | None:
@@ -130,25 +144,34 @@ class Agent:
 
         self._graph = create_agent(
             model=self.model,
-            tools=make_tools(clinic, notify_staff),
+            tools=make_tools(clinic, notify_staff, desk),
             middleware=middleware,
             # Per-run facts for the tools (who the patient is). The model doesn't see them.
             context_schema=PatientContext,
-            # Memory per conversation ("thread"). It lives in RAM, so a restart
-            # clears it. A database comes with the booking step.
+            # Conversation memory per chat ("thread"). It lives in RAM, so a
+            # restart clears it. Appointments themselves are saved in the database.
             checkpointer=InMemorySaver(),
         )
         self._threads: dict[str, str] = {}
         self._thread_numbers = itertools.count(1)
         self._locks: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
-        # Staff replies waiting to be added to the agent's memory (see add_staff_message)
-        self._staff_messages: dict[str, list[str]] = defaultdict(list)
+        # Things that happened outside the conversation (staff replies, button
+        # taps), waiting to be added to the agent's memory. See _note.
+        self._notes: dict[str, list[str]] = defaultdict(list)
         self.last_run: dict[str, RunInfo] = {}
 
     def add_staff_message(self, conversation_id: str, text: str) -> None:
-        """Remember that staff wrote to this patient. It goes into the agent's memory
-        just before the patient's next message, so the agent knows what staff said."""
-        self._staff_messages[conversation_id].append(text)
+        """Staff wrote to this patient (from the staff group)."""
+        self._note(conversation_id, f"{STAFF_PREFIX} {text}")
+
+    def add_booking_note(self, conversation_id: str, text: str) -> None:
+        """The patient tapped Confirm or Cancel on a booking."""
+        self._note(conversation_id, f"{BOOKING_PREFIX} {text}")
+
+    def _note(self, conversation_id: str, text: str) -> None:
+        # Added to the agent's memory just before the patient's next message,
+        # so the agent knows what happened in between.
+        self._notes[conversation_id].append(text)
 
     def forget(self, conversation_id: str) -> None:
         """Start the conversation over (used by /start): a new thread has no history."""
@@ -163,8 +186,8 @@ class Agent:
         # One message at a time per chat, so two quick messages can't mix up its history.
         async with self._locks[conversation_id]:
             config = {"configurable": {"thread_id": self._thread_id(conversation_id)}}
-            staff = self._staff_messages.pop(conversation_id, [])
-            new_messages = [{"role": "assistant", "content": f"{STAFF_PREFIX} {note}"} for note in staff]
+            notes = self._notes.pop(conversation_id, [])
+            new_messages = [{"role": "assistant", "content": note} for note in notes]
             new_messages.append({"role": "user", "content": text})
             context = PatientContext(conversation_id=conversation_id, patient_name=patient_name or "unknown")
             try:

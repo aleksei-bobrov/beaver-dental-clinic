@@ -14,6 +14,7 @@ from typing import Awaitable, Callable, Literal, Optional
 
 from langchain.tools import ToolRuntime, tool
 
+from booking import BookingDesk
 from clinic import DAY_NAMES, DAYS, Clinic
 
 log = logging.getLogger("clinic-bot.tools")
@@ -35,8 +36,13 @@ class PatientContext:
     patient_name: str
 
 
-def make_tools(clinic: Clinic, notify_staff: Optional[NotifyStaff] = None) -> list:
-    """Build the tools for one clinic. Returns a list for create_agent."""
+def make_tools(
+    clinic: Clinic,
+    notify_staff: Optional[NotifyStaff] = None,
+    desk: Optional[BookingDesk] = None,
+) -> list:
+    """Build the tools for one clinic. Returns a list for create_agent.
+    The booking tools are only included when there's a booking desk."""
 
     @tool
     def get_clinic_info(topic: Topic) -> str:
@@ -70,7 +76,34 @@ def make_tools(clinic: Clinic, notify_staff: Optional[NotifyStaff] = None) -> li
                 log.exception("Hand-off to staff failed")
         return json.dumps(handoff_result(clinic, delivered), ensure_ascii=False)
 
-    return [get_clinic_info, hand_off_to_staff]
+    tools = [get_clinic_info, hand_off_to_staff]
+    if desk is None:
+        return tools
+
+    @tool
+    def find_free_slots(service: str, date: str = "") -> str:
+        """Find free appointment times for a service. Use it before offering any
+        times, and never offer a time it didn't return.
+
+        service: the service's name, e.g. "Professional cleaning".
+        date: a specific day as YYYY-MM-DD. Leave it empty to get the next days
+        that have free times.
+        """
+        return json.dumps(desk.free_times(service, date or None), ensure_ascii=False)
+
+    @tool
+    def request_booking(service: str, date: str, time: str, runtime: ToolRuntime[PatientContext]) -> str:
+        """Prepare a booking once the patient has chosen a service and one of the
+        free times. The patient then gets Confirm and Cancel buttons, and the
+        appointment is only booked when they tap Confirm.
+
+        date: the day as YYYY-MM-DD. time: the start time as HH:MM (24-hour clock).
+        """
+        patient = runtime.context
+        result = desk.propose(patient.conversation_id, patient.patient_name, service, date, time)
+        return json.dumps(result, ensure_ascii=False)
+
+    return tools + [find_free_slots, request_booking]
 
 
 def handoff_result(clinic: Clinic, delivered: bool) -> dict:

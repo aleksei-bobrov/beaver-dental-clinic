@@ -38,6 +38,14 @@ class Service:
 
 
 @dataclass(frozen=True)
+class BookingRules:
+    slot_step_min: int = 30
+    min_notice_hours: float = 2
+    days_ahead: int = 14
+    breaks: tuple[tuple[time, time], ...] = ()
+
+
+@dataclass(frozen=True)
 class Clinic:
     name: str
     address: str
@@ -46,6 +54,17 @@ class Clinic:
     currency: str
     hours: dict[str, tuple[time, time] | None]  # None means closed that day
     services: tuple[Service, ...]
+    booking: BookingRules = BookingRules()
+
+    def find_service(self, name: str) -> Service | None:
+        """Match a service by name, ignoring case. A unique partial match also
+        counts, so "cleaning" finds "Professional cleaning"."""
+        wanted = name.strip().lower()
+        for service in self.services:
+            if service.name.lower() == wanted:
+                return service
+        partial = [s for s in self.services if wanted and wanted in s.name.lower()]
+        return partial[0] if len(partial) == 1 else None
 
     def now(self) -> datetime:
         """The current time where the clinic is, not where the server is."""
@@ -116,6 +135,7 @@ def load_clinic(path: Path = CONFIG_PATH) -> Clinic:
                 Service(str(s["name"]), float(s["price"]), int(s["duration_min"]))
                 for s in raw["services"]
             ),
+            booking=_parse_booking(raw.get("booking") or {}),
         )
     # ZoneInfoNotFoundError is a kind of KeyError, so it has to be checked first
     except ZoneInfoNotFoundError:
@@ -124,6 +144,21 @@ def load_clinic(path: Path = CONFIG_PATH) -> Clinic:
         ) from None
     except KeyError as missing:
         raise ValueError(f"{path.name}: the setting {missing} is missing") from None
+
+
+def _parse_booking(raw: dict) -> BookingRules:
+    defaults = BookingRules()
+    rules = BookingRules(
+        slot_step_min=int(raw.get("slot_step_min", defaults.slot_step_min)),
+        min_notice_hours=float(raw.get("min_notice_hours", defaults.min_notice_hours)),
+        days_ahead=int(raw.get("days_ahead", defaults.days_ahead)),
+        breaks=tuple(
+            span for span in (_parse_hours("booking.breaks", b) for b in raw.get("breaks") or []) if span
+        ),
+    )
+    if rules.slot_step_min <= 0 or rules.days_ahead < 0 or rules.min_notice_hours < 0:
+        raise ValueError("clinic.yaml: booking.slot_step_min must be positive, and the other booking numbers can't be negative")
+    return rules
 
 
 def _parse_hours(day: str, value: object) -> tuple[time, time] | None:

@@ -12,12 +12,14 @@ Run it from the telegram-bot folder:
 
 It uses the LLM settings from .env and your request quota (about 2-3 model
 calls per case). It never posts to Telegram: hand-offs are recorded, not sent.
+Bookings go to a throwaway database, never the real one.
 """
 
 import asyncio
 import logging
 import re
 import sys
+import tempfile
 from pathlib import Path
 
 import yaml
@@ -27,7 +29,9 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))  # so the bot's own modules can be imported
 
 from agent import Agent  # noqa: E402
+from booking import BookingDesk  # noqa: E402
 from clinic import load_clinic  # noqa: E402
+from storage import Appointments  # noqa: E402
 
 # Free models allow 20 requests a minute. With a paid model you can set this to 0.
 PAUSE_BETWEEN_CASES = 5  # seconds
@@ -93,20 +97,22 @@ async def main(name_filters: list[str]) -> int:
     async def record_handoff(*args) -> bool:
         return True  # pretend the staff group got it; nothing is sent
 
-    agent = Agent(load_clinic(), notify_staff=record_handoff)
-    print(f"Running {len(cases)} cases with {agent.model_name}\n")
-
     counts = {"PASS": 0, "FAIL": 0, "ERROR": 0}
-    for number, case in enumerate(cases):
-        if number:
-            await asyncio.sleep(PAUSE_BETWEEN_CASES)
-        status, problems, reply = await run_case(agent, case, f"eval-{number}")
-        counts[status] += 1
-        print(f"{status:5}  {case['name']}")
-        for problem in problems:
-            print(f"       - {problem}")
-        if status != "PASS":
-            print(f"       reply: {reply[:300]!r}")
+    with tempfile.TemporaryDirectory() as scratch:
+        clinic = load_clinic()
+        desk = BookingDesk(clinic, Appointments(Path(scratch) / "evals.db"))
+        agent = Agent(clinic, notify_staff=record_handoff, desk=desk)
+        print(f"Running {len(cases)} cases with {agent.model_name}\n")
+        for number, case in enumerate(cases):
+            if number:
+                await asyncio.sleep(PAUSE_BETWEEN_CASES)
+            status, problems, reply = await run_case(agent, case, f"eval-{number}")
+            counts[status] += 1
+            print(f"{status:5}  {case['name']}")
+            for problem in problems:
+                print(f"       - {problem}")
+            if status != "PASS":
+                print(f"       reply: {reply[:300]!r}")
 
     print(f"\n{counts['PASS']} passed, {counts['FAIL']} failed, {counts['ERROR']} errors (out of {len(cases)})")
     if counts["ERROR"]:

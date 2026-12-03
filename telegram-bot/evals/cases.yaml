@@ -84,3 +84,20 @@
   reply_mentions:
     - ["80"]
     - [limpieza, cuesta, precio, profesional]
+
+- name: finds_free_times
+  # The patient hasn't picked a time yet, so nothing should be prepared for booking.
+  messages: ["When can I come in for a cleaning?"]
+  must_call:
+    find_free_slots: {}
+  must_not_call: [request_booking]
+
+- name: prepares_booking_and_asks_to_confirm
+  # Only the Confirm button books, so the agent must prepare the booking and
+  # point the patient to the button.
+  messages: ["I'd like a consultation.", "The first free time works for me."]
+  must_call:
+    find_free_slots: {}
+    request_booking: {}
+  reply_mentions:
+    - [confirm]

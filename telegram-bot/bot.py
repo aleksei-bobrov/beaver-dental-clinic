@@ -14,9 +14,11 @@ import contextlib
 import logging
 import os
 import re
+from datetime import timedelta
+from pathlib import Path
 
 from dotenv import load_dotenv
-from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram import BotCommand, BotCommandScopeChat, InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.constants import ChatAction
 from telegram.error import BadRequest, TelegramError
 from telegram.ext import (
@@ -30,7 +32,9 @@ from telegram.ext import (
 )
 
 from agent import Agent
+from booking import BookingDesk, BookingError
 from clinic import load_clinic
+from storage import Appointments
 
 # --- Logging ----------------------------------------------------------------
 logging.basicConfig(
@@ -79,12 +83,21 @@ REASON_LABELS = {
 }
 
 
-async def notify_staff(conversation_id: str, patient_name: str, reason: str, summary: str) -> bool:
-    """Post a hand-off in the staff group. The agent's hand_off_to_staff tool calls this.
-    Returns whether it was delivered."""
+async def post_to_staff(text: str) -> bool:
+    """Post a message in the staff group. Returns whether it was delivered."""
     if STAFF_CHAT_ID is None or APP is None:
-        log.warning("A hand-off was requested, but STAFF_CHAT_ID isn't set in .env")
+        log.warning("Can't post to staff: STAFF_CHAT_ID isn't set in .env")
         return False
+    try:
+        await APP.bot.send_message(STAFF_CHAT_ID, text)
+    except TelegramError:
+        log.exception("Couldn't post in the staff group")
+        return False
+    return True
+
+
+async def notify_staff(conversation_id: str, patient_name: str, reason: str, summary: str) -> bool:
+    """Post a hand-off in the staff group. The agent's hand_off_to_staff tool calls this."""
     text = (
         f"{REASON_LABELS.get(reason, '🔔 Hand-off')}\n"
         f"From: {patient_name}\n\n"
@@ -92,18 +105,18 @@ async def notify_staff(conversation_id: str, patient_name: str, reason: str, sum
         "↩️ Reply to this message to answer the patient.\n"
         f"{PATIENT_ID_LINE.format(conversation_id)}"
     )
-    try:
-        await APP.bot.send_message(STAFF_CHAT_ID, text)
-    except TelegramError:
-        log.exception("Couldn't post the hand-off in the staff group")
-        return False
-    log.info("Handed off chat %s to staff (%s)", conversation_id, reason)
-    return True
+    delivered = await post_to_staff(text)
+    if delivered:
+        log.info("Handed off chat %s to staff (%s)", conversation_id, reason)
+    return delivered
 
 
 # Read once at startup, so restart the bot after editing clinic.yaml or .env.
 CLINIC = load_clinic()
-AGENT = Agent(CLINIC, notify_staff=notify_staff)
+# The appointments database: one file, created on first start
+DATABASE_FILE = Path(os.getenv("DATABASE_FILE") or Path(__file__).with_name("clinic.db"))
+DESK = BookingDesk(CLINIC, Appointments(DATABASE_FILE))
+AGENT = Agent(CLINIC, notify_staff=notify_staff, desk=DESK)
 
 # --- Screens (the button shortcuts) -----------------------------------------
 # Every button carries a hidden "callback data" string. When someone taps it,
@@ -138,7 +151,10 @@ def menu_text() -> str:
 
 
 def booking_text() -> str:
-    return f"Online booking is coming soon.\nFor now, please call us: {CLINIC.phone}"
+    return (
+        "Just tell me which service you'd like and roughly when, for example:\n"
+        "\"A cleaning next Tuesday morning\" or \"The first free consultation\"."
+    )
 
 
 # One place that says what each screen shows: (text, buttons).
@@ -223,11 +239,67 @@ def patient_name(update: Update) -> str:
 
 
 async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Typed messages: the agent answers."""
+    """Typed messages: the agent answers. If it just prepared a booking, the
+    reply gets Confirm and Cancel buttons."""
     chat_id = update.effective_chat.id
     async with typing_indicator(context, chat_id):
         answer = await AGENT.reply(str(chat_id), update.effective_message.text, patient_name(update))
-    await update.effective_message.reply_text(answer[:4000])  # Telegram allows 4096 characters
+    buttons = None
+    proposal = DESK.pending(str(chat_id))
+    if proposal is not None and not proposal.shown:
+        proposal.shown = True
+        buttons = InlineKeyboardMarkup(
+            [[
+                InlineKeyboardButton("✅ Confirm", callback_data=f"confirm:{proposal.id}"),
+                InlineKeyboardButton("❌ Cancel", callback_data=f"decline:{proposal.id}"),
+            ]]
+        )
+    await update.effective_message.reply_text(answer[:4000], reply_markup=buttons)  # Telegram allows 4096 characters
+
+
+async def on_booking_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """The patient tapped Confirm or Cancel. This code books, not the model."""
+    query = update.callback_query
+    await query.answer()
+    action, proposal_id = query.data.split(":", 1)
+    conversation_id = str(update.effective_chat.id)
+    proposal = DESK.pending(conversation_id)
+    await query.edit_message_reply_markup(reply_markup=None)  # the buttons work only once
+
+    if action == "decline":
+        DESK.decline(conversation_id, proposal_id)
+        AGENT.add_booking_note(conversation_id, "The patient tapped Cancel. Nothing was booked.")
+        await query.message.reply_text("OK, nothing is booked. Would you like other times?")
+        return
+
+    try:
+        appointment = DESK.confirm(conversation_id, proposal_id)
+    except BookingError as error:
+        AGENT.add_booking_note(conversation_id, f"Booking failed: {error}")
+        await query.message.reply_text(str(error))
+        return
+    summary = DESK.describe(appointment.service, appointment.starts_at, proposal.service.duration_min)
+    AGENT.add_booking_note(conversation_id, f"Booked: {summary}.")
+    log.info("Booked appointment %s for chat %s", appointment.id, conversation_id)
+    await query.message.reply_text(f"✅ Booked: {summary}.\nSee you then! The address is {CLINIC.address}.")
+    await post_to_staff(f"📅 New appointment\n{summary}\nPatient: {appointment.patient_name}")
+
+
+async def schedule(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/schedule in the staff group: appointments for the next 7 days."""
+    now = CLINIC.now()
+    appointments = DESK.appointments.between(now, now + timedelta(days=7))
+    if not appointments:
+        await update.effective_message.reply_text("No appointments in the next 7 days.")
+        return
+    lines, current_day = [], None
+    for a in appointments:
+        start, end = a.starts_at.astimezone(CLINIC.timezone), a.ends_at.astimezone(CLINIC.timezone)
+        if start.date() != current_day:
+            current_day = start.date()
+            lines.append(f"\n{start:%A %d %B}")
+        lines.append(f"{start:%H:%M}-{end:%H:%M}  {a.service}, {a.patient_name}")
+    await update.effective_message.reply_text("📅 Next 7 days" + "\n".join(lines))
 
 
 async def staff_reply(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -273,7 +345,7 @@ async def non_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 async def post_init(app: Application) -> None:
-    """Runs once after startup. Sets the command list behind Telegram's Menu button."""
+    """Runs once after startup. Sets the command lists behind Telegram's Menu button."""
     await app.bot.set_my_commands(
         [
             BotCommand("start", "Start over"),
@@ -282,6 +354,13 @@ async def post_init(app: Application) -> None:
             BotCommand("help", "What I can do"),
         ]
     )
+    if STAFF_CHAT_ID is not None:
+        # A separate menu in the staff group only
+        with contextlib.suppress(TelegramError):  # e.g. the bot was removed from the group
+            await app.bot.set_my_commands(
+                [BotCommand("schedule", "Appointments for the next 7 days")],
+                scope=BotCommandScopeChat(STAFF_CHAT_ID),
+            )
 
 
 # --- Wiring -----------------------------------------------------------------
@@ -302,6 +381,8 @@ def main() -> None:
     app.add_handler(CommandHandler("prices", prices))
     app.add_handler(CommandHandler("hours", hours))
     app.add_handler(CommandHandler("help", help_command))
+    # Confirm/Cancel buttons first; every other button is a menu screen
+    app.add_handler(CallbackQueryHandler(on_booking_button, pattern=r"^(confirm|decline):"))
     app.add_handler(CallbackQueryHandler(on_button))
     # Only new messages in private chats: the agent shouldn't answer edited
     # messages, or talk in groups.
@@ -309,10 +390,12 @@ def main() -> None:
     app.add_handler(MessageHandler(private & filters.TEXT & ~filters.COMMAND, chat))
     app.add_handler(MessageHandler(private & filters.COMMAND, unknown_command))
     app.add_handler(MessageHandler(private & ~filters.TEXT, non_text))
-    # The staff group: replies to hand-off messages go to the patient
+    # The staff group: replies to hand-off messages go to the patient, and
+    # /schedule lists the coming appointments
     if STAFF_CHAT_ID is not None:
-        staff_replies = filters.Chat(chat_id=STAFF_CHAT_ID) & filters.REPLY & filters.TEXT & ~filters.COMMAND
-        app.add_handler(MessageHandler(staff_replies, staff_reply))
+        staff_group = filters.Chat(chat_id=STAFF_CHAT_ID)
+        app.add_handler(CommandHandler("schedule", schedule, filters=staff_group))
+        app.add_handler(MessageHandler(staff_group & filters.REPLY & filters.TEXT & ~filters.COMMAND, staff_reply))
     # Tells you a group's chat ID when the bot is added to it
     app.add_handler(ChatMemberHandler(on_my_chat_member, ChatMemberHandler.MY_CHAT_MEMBER))
 

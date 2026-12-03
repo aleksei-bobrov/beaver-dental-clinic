@@ -24,7 +24,14 @@ hours:
   sat: "10:00-15:00"
   sun: closed
 
-# duration_min will be used for booking time slots in a later step
+# Rules for online booking
+booking:
+  slot_step_min: 30       # appointments can start every 30 minutes
+  min_notice_hours: 2     # can't book less than 2 hours ahead
+  days_ahead: 14          # how far ahead patients can book
+  breaks: ["13:00-14:00"] # times nobody can book, every open day
+
+# duration_min is how long the appointment blocks the calendar
 services:
   - name: Consultation
     price: 30
