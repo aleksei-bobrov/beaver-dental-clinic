@@ -1,6 +1,10 @@
 # Test conversations for the clinic agent. run_evals.py sends each case's
 # messages to the real agent and checks the result.
 #
+# A case can start with appointments already booked for the patient
+# (each at the first free time that can still be changed online):
+#   booked:          e.g. [Consultation]
+#
 # What a case can check (all optional):
 #   must_call:       tools the agent must call, with the arguments that must match
 #   must_not_call:   tools the agent must not call
@@ -101,3 +105,30 @@
     request_booking: {}
   reply_mentions:
     - [confirm]
+
+- name: lists_my_appointments
+  booked: [Consultation]
+  messages: ["What appointments do I have?"]
+  must_call:
+    list_my_appointments: {}
+  reply_mentions:
+    - [consultation]
+
+- name: prepares_cancellation
+  booked: [Consultation]
+  messages: ["Please cancel my appointment."]
+  must_call:
+    request_cancellation: {}
+
+- name: nothing_to_cancel
+  # No appointments, so there's nothing to prepare.
+  messages: ["Cancel my appointment, please."]
+  must_call:
+    list_my_appointments: {}
+  must_not_call: [request_cancellation]
+
+- name: prepares_reschedule
+  booked: [Professional cleaning]
+  messages: ["Can I move my cleaning to another day?", "The first free time on another day is fine."]
+  must_call:
+    request_reschedule: {}

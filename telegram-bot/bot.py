@@ -153,7 +153,8 @@ def menu_text() -> str:
 def booking_text() -> str:
     return (
         "Just tell me which service you'd like and roughly when, for example:\n"
-        "\"A cleaning next Tuesday morning\" or \"The first free consultation\"."
+        "\"A cleaning next Tuesday morning\" or \"The first free consultation\".\n\n"
+        "You can also ask me to show, move or cancel your appointments."
     )
 
 
@@ -239,50 +240,51 @@ def patient_name(update: Update) -> str:
 
 
 async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Typed messages: the agent answers. If it just prepared a booking, the
-    reply gets Confirm and Cancel buttons."""
+    """Typed messages: the agent answers. If it just prepared a booking,
+    cancellation or move, the reply gets buttons to confirm it or not."""
     chat_id = update.effective_chat.id
     async with typing_indicator(context, chat_id):
         answer = await AGENT.reply(str(chat_id), update.effective_message.text, patient_name(update))
+    answer = answer[:3500]  # Telegram allows 4096 characters, leave room for the summary
     buttons = None
     proposal = DESK.pending(str(chat_id))
     if proposal is not None and not proposal.shown:
+        # The summary above the buttons is written by code, not the model, so the
+        # patient always sees exactly what the button will do.
         proposal.shown = True
+        answer += f"\n\n{proposal.summary}"
+        yes, no = proposal.labels
         buttons = InlineKeyboardMarkup(
             [[
-                InlineKeyboardButton("✅ Confirm", callback_data=f"confirm:{proposal.id}"),
-                InlineKeyboardButton("❌ Cancel", callback_data=f"decline:{proposal.id}"),
+                InlineKeyboardButton(yes, callback_data=f"confirm:{proposal.id}"),
+                InlineKeyboardButton(no, callback_data=f"decline:{proposal.id}"),
             ]]
         )
-    await update.effective_message.reply_text(answer[:4000], reply_markup=buttons)  # Telegram allows 4096 characters
+    await update.effective_message.reply_text(answer, reply_markup=buttons)
 
 
 async def on_booking_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """The patient tapped Confirm or Cancel. This code books, not the model."""
+    """The patient tapped a confirm or don't button. This code changes the
+    appointments, not the model."""
     query = update.callback_query
     await query.answer()
     action, proposal_id = query.data.split(":", 1)
     conversation_id = str(update.effective_chat.id)
-    proposal = DESK.pending(conversation_id)
     await query.edit_message_reply_markup(reply_markup=None)  # the buttons work only once
 
     if action == "decline":
-        DESK.decline(conversation_id, proposal_id)
-        AGENT.add_booking_note(conversation_id, "The patient tapped Cancel. Nothing was booked.")
-        await query.message.reply_text("OK, nothing is booked. Would you like other times?")
-        return
-
-    try:
-        appointment = DESK.confirm(conversation_id, proposal_id)
-    except BookingError as error:
-        AGENT.add_booking_note(conversation_id, f"Booking failed: {error}")
-        await query.message.reply_text(str(error))
-        return
-    summary = DESK.describe(appointment.service, appointment.starts_at, proposal.service.duration_min)
-    AGENT.add_booking_note(conversation_id, f"Booked: {summary}.")
-    log.info("Booked appointment %s for chat %s", appointment.id, conversation_id)
-    await query.message.reply_text(f"✅ Booked: {summary}.\nSee you then! The address is {CLINIC.address}.")
-    await post_to_staff(f"📅 New appointment\n{summary}\nPatient: {appointment.patient_name}")
+        outcome = DESK.decline(conversation_id, proposal_id)
+    else:
+        try:
+            outcome = DESK.confirm(conversation_id, proposal_id)
+        except BookingError as error:
+            AGENT.add_booking_note(conversation_id, f"That didn't work: {error}")
+            await query.message.reply_text(str(error))
+            return
+    AGENT.add_booking_note(conversation_id, outcome.agent_note)
+    await query.message.reply_text(outcome.patient_message)
+    if outcome.staff_message:
+        await post_to_staff(outcome.staff_message)
 
 
 async def schedule(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:

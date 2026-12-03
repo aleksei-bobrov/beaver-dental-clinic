@@ -100,10 +100,43 @@ def make_tools(
         date: the day as YYYY-MM-DD. time: the start time as HH:MM (24-hour clock).
         """
         patient = runtime.context
-        result = desk.propose(patient.conversation_id, patient.patient_name, service, date, time)
+        result = desk.propose_booking(patient.conversation_id, patient.patient_name, service, date, time)
         return json.dumps(result, ensure_ascii=False)
 
-    return tools + [find_free_slots, request_booking]
+    # The patient's own appointments. Which patient comes from the runtime
+    # context, never from the model, so nobody can see or change someone else's.
+    @tool
+    def list_my_appointments(runtime: ToolRuntime[PatientContext], include_past: bool = False) -> str:
+        """List this patient's appointments, with the appointment_id needed to
+        cancel or move one. Use it whenever the patient asks about their bookings.
+
+        include_past: also list past appointments.
+        """
+        return json.dumps(desk.my_appointments(runtime.context.conversation_id, include_past), ensure_ascii=False)
+
+    @tool
+    def request_cancellation(appointment_id: int, runtime: ToolRuntime[PatientContext]) -> str:
+        """Prepare cancelling one of this patient's appointments (appointment_id
+        from list_my_appointments). The patient then gets buttons, and the
+        appointment is only cancelled when they confirm.
+        """
+        patient = runtime.context
+        result = desk.propose_cancel(patient.conversation_id, patient.patient_name, appointment_id)
+        return json.dumps(result, ensure_ascii=False)
+
+    @tool
+    def request_reschedule(appointment_id: int, date: str, time: str, runtime: ToolRuntime[PatientContext]) -> str:
+        """Prepare moving one of this patient's appointments (appointment_id from
+        list_my_appointments) to a new free time from find_free_slots. The
+        patient then gets buttons, and it only moves when they confirm.
+
+        date: the new day as YYYY-MM-DD. time: the new start time as HH:MM (24-hour clock).
+        """
+        patient = runtime.context
+        result = desk.propose_move(patient.conversation_id, patient.patient_name, appointment_id, date, time)
+        return json.dumps(result, ensure_ascii=False)
+
+    return tools + [find_free_slots, request_booking, list_my_appointments, request_cancellation, request_reschedule]
 
 
 def handoff_result(clinic: Clinic, delivered: bool) -> dict:

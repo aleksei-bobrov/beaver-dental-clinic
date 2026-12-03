@@ -30,6 +30,7 @@ booking:
   min_notice_hours: 2     # can't book less than 2 hours ahead
   days_ahead: 14          # how far ahead patients can book
   breaks: ["13:00-14:00"] # times nobody can book, every open day
+  change_notice_hours: 2  # can't cancel or move online less than 2 hours before
 
 # duration_min is how long the appointment blocks the calendar
 services:

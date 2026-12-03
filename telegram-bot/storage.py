@@ -94,6 +94,54 @@ class Appointments:
             ).fetchall()
         return [_appointment(row) for row in rows]
 
+    def get(self, appointment_id: int) -> Appointment | None:
+        with closing(self._connect()) as db:
+            row = db.execute("SELECT * FROM appointments WHERE id = ?", (appointment_id,)).fetchone()
+        return _appointment(row) if row else None
+
+    def for_patient(self, patient_id: str, after: datetime) -> list[Appointment]:
+        """A patient's booked appointments that start after `after`, earliest first."""
+        with closing(self._connect()) as db:
+            rows = db.execute(
+                "SELECT * FROM appointments WHERE patient_id = ? AND status = 'booked' AND starts_at > ?"
+                " ORDER BY starts_at",
+                (patient_id, _utc(after)),
+            ).fetchall()
+        return [_appointment(row) for row in rows]
+
+    def cancel(self, appointment_id: int) -> bool:
+        """Mark an appointment as cancelled. The row stays, so there's a history.
+        Returns False if it wasn't booked (already cancelled, or no such id)."""
+        with closing(self._connect()) as db:
+            cursor = db.execute(
+                "UPDATE appointments SET status = 'cancelled' WHERE id = ? AND status = 'booked'",
+                (appointment_id,),
+            )
+        return cursor.rowcount == 1
+
+    def move(self, appointment_id: int, starts_at: datetime, ends_at: datetime) -> Appointment:
+        """Give a booked appointment a new time, or raise SlotTaken if the new
+        time overlaps another booking. Like book(), it's one transaction."""
+        start, end = _utc(starts_at), _utc(ends_at)
+        with closing(self._connect()) as db:
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                clash = db.execute(
+                    "SELECT 1 FROM appointments WHERE status = 'booked' AND id != ? AND starts_at < ? AND ends_at > ?",
+                    (appointment_id, end, start),
+                ).fetchone()
+                if clash:
+                    raise SlotTaken()
+                db.execute(
+                    "UPDATE appointments SET starts_at = ?, ends_at = ? WHERE id = ? AND status = 'booked'",
+                    (start, end, appointment_id),
+                )
+                db.execute("COMMIT")
+            except BaseException:
+                db.execute("ROLLBACK")
+                raise
+        return self.get(appointment_id)
+
 
 def _utc(moment: datetime) -> str:
     return moment.astimezone(timezone.utc).isoformat(timespec="seconds")

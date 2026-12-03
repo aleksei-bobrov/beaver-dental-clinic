@@ -20,6 +20,7 @@ import logging
 import re
 import sys
 import tempfile
+from datetime import date, datetime, time, timedelta
 from pathlib import Path
 
 import yaml
@@ -69,8 +70,28 @@ def check(case: dict, reply: str, calls: list[dict]) -> list[str]:
     return problems
 
 
-async def run_case(agent: Agent, case: dict, conversation_id: str) -> tuple[str, list[str], str]:
+def book_first_free(desk: BookingDesk, conversation_id: str, service_name: str) -> None:
+    """Give the eval patient an appointment at the first free time that is still
+    changeable online, with an hour to spare so it stays changeable while the case runs."""
+    service = desk.clinic.find_service(service_name)
+    if service is None:
+        raise ValueError(f"cases.yaml: unknown service {service_name!r} in booked")
+    clinic = desk.clinic
+    earliest = clinic.now() + timedelta(hours=clinic.booking.change_notice_hours + 1)
+    for day in desk.free_times(service.name)["free"]:
+        for at in day["times"]:
+            start = datetime.combine(date.fromisoformat(day["date"]), time.fromisoformat(at), tzinfo=clinic.timezone)
+            if start >= earliest:
+                end = start + timedelta(minutes=service.duration_min)
+                desk.appointments.book(conversation_id, "Eval Patient", service.name, start, end)
+                return
+    raise RuntimeError(f"no free time to book {service.name} for the eval")
+
+
+async def run_case(agent: Agent, case: dict, conversation_id: str, desk: BookingDesk | None = None) -> tuple[str, list[str], str]:
     """Play one case. Returns (PASS / FAIL / ERROR, problems, last reply)."""
+    for service_name in case.get("booked") or []:
+        book_first_free(desk, conversation_id, service_name)
     calls: list[dict] = []
     reply = ""
     for text in case["messages"]:
@@ -106,7 +127,7 @@ async def main(name_filters: list[str]) -> int:
         for number, case in enumerate(cases):
             if number:
                 await asyncio.sleep(PAUSE_BETWEEN_CASES)
-            status, problems, reply = await run_case(agent, case, f"eval-{number}")
+            status, problems, reply = await run_case(agent, case, f"eval-{number}", desk)
             counts[status] += 1
             print(f"{status:5}  {case['name']}")
             for problem in problems:
