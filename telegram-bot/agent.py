@@ -16,6 +16,7 @@ import asyncio
 import itertools
 import logging
 from collections import defaultdict
+from dataclasses import dataclass, field
 from typing import Any
 
 from langchain.agents import AgentState, create_agent
@@ -77,6 +78,14 @@ def trim(messages: list) -> list | None:
     return None  # one very long turn: leave it alone rather than cut it mid-way
 
 
+@dataclass
+class RunInfo:
+    """What happened while answering the latest message. The evals check this."""
+
+    tool_calls: list[dict] = field(default_factory=list)  # [{"name": ..., "args": {...}}]
+    failed: bool = False  # True when the patient got a "trouble answering" message
+
+
 def _name(model: Any) -> str:
     return getattr(model, "model_name", None) or getattr(model, "model", None) or "unknown"
 
@@ -134,6 +143,7 @@ class Agent:
         self._locks: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
         # Staff replies waiting to be added to the agent's memory (see add_staff_message)
         self._staff_messages: dict[str, list[str]] = defaultdict(list)
+        self.last_run: dict[str, RunInfo] = {}
 
     def add_staff_message(self, conversation_id: str, text: str) -> None:
         """Remember that staff wrote to this patient. It goes into the agent's memory
@@ -161,6 +171,7 @@ class Agent:
                 result = await self._graph.ainvoke({"messages": new_messages}, config=config, context=context)
             except Exception as error:
                 log.exception("Agent run failed%s", _error_details(error))
+                self.last_run[conversation_id] = RunInfo(failed=True)
                 # The thread may be left half-finished (say, a tool request with
                 # no result), which would break the next call. Start fresh instead.
                 self.forget(conversation_id)
@@ -171,6 +182,7 @@ class Agent:
             messages = result["messages"]
             _log_run(messages)
             answer = final_text(messages)
+            self.last_run[conversation_id] = RunInfo(tool_calls=tool_calls_since_patient(messages), failed=not answer)
             if not answer:
                 log.warning("No final answer (model call limit reached, or an empty reply)")
                 self.forget(conversation_id)
@@ -202,10 +214,24 @@ def final_text(messages: list) -> str:
     ).strip()
 
 
+def _since_patient(messages: list) -> list:
+    """The messages produced while answering the latest patient message."""
+    start = max((i for i, m in enumerate(messages) if isinstance(m, HumanMessage)), default=0)
+    return messages[start:]
+
+
+def tool_calls_since_patient(messages: list) -> list[dict]:
+    return [
+        {"name": call["name"], "args": call["args"]}
+        for message in _since_patient(messages)
+        if isinstance(message, AIMessage)
+        for call in message.tool_calls
+    ]
+
+
 def _log_run(messages: list) -> None:
     """Log what happened for the latest patient message: model calls with their token counts, and tool calls."""
-    start = max((i for i, m in enumerate(messages) if isinstance(m, HumanMessage)), default=0)
-    for message in messages[start:]:
+    for message in _since_patient(messages):
         if isinstance(message, AIMessage):
             usage = message.usage_metadata or {}
             log.info("LLM call: input_tokens=%s output_tokens=%s", usage.get("input_tokens"), usage.get("output_tokens"))
