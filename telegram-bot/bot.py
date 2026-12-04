@@ -16,7 +16,7 @@ import contextlib
 import logging
 import os
 import re
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -37,6 +37,7 @@ from agent import Agent
 from booking import BookingDesk, BookingError
 from clinic import load_clinic
 from storage import Appointments
+from usage import Usage, UsageLog
 
 # --- Logging ----------------------------------------------------------------
 logging.basicConfig(
@@ -68,6 +69,28 @@ def _staff_chat_id() -> int | None:
 # The Telegram group where staff get hand-offs. Optional: without it the agent
 # asks patients to call instead.
 STAFF_CHAT_ID = _staff_chat_id()
+
+
+def _env_number(name: str, default: float) -> float:
+    value = os.getenv(name, "").strip()
+    if not value:
+        return default
+    try:
+        number = float(value)
+    except ValueError:
+        raise SystemExit(f"{name} must be a number, got {value!r}") from None
+    if number < 0:
+        raise SystemExit(f"{name} can't be negative, got {value!r}")
+    return number
+
+
+# The most messages one patient can send the agent in 24 hours, so a single
+# person can't use up the whole LLM budget. 0 means no limit.
+DAILY_MESSAGE_LIMIT = int(_env_number("DAILY_MESSAGE_LIMIT", 30))
+# The model's prices in dollars per million tokens, for the cost estimate in
+# /stats. Free models cost nothing, so these default to 0.
+INPUT_PRICE = _env_number("LLM_INPUT_PRICE", 0)
+OUTPUT_PRICE = _env_number("LLM_OUTPUT_PRICE", 0)
 
 # Set in main(). notify_staff needs it to post in the staff group.
 APP: Application | None = None
@@ -118,7 +141,9 @@ CLINIC = load_clinic()
 # The appointments database: one file, created on first start
 DATABASE_FILE = Path(os.getenv("DATABASE_FILE") or Path(__file__).with_name("clinic.db"))
 DESK = BookingDesk(CLINIC, Appointments(DATABASE_FILE))
-AGENT = Agent(CLINIC, notify_staff=notify_staff, desk=DESK)
+# Every answered message is counted (tokens, tools), for /stats and the daily limit
+USAGE = UsageLog(DATABASE_FILE)
+AGENT = Agent(CLINIC, notify_staff=notify_staff, desk=DESK, on_run=USAGE.record)
 
 # --- Screens (the button shortcuts) -----------------------------------------
 # Every button carries a hidden "callback data" string. When someone taps it,
@@ -146,10 +171,17 @@ def back_to_menu() -> InlineKeyboardMarkup:
 def menu_text() -> str:
     # Saying up front that this is an AI is required by Anthropic's usage policy
     # for external-facing products, and it's good practice with any provider.
-    return (
+    text = (
         f"Hi! I'm the AI assistant of {CLINIC.name}.\n"
         "Ask me anything about our services, prices or opening hours, or tap a button."
     )
+    if CLINIC.demo:
+        # Free models may keep what people type, so real health details don't belong here
+        text += (
+            f"\n\n🧪 This is a demo: {CLINIC.name} isn't a real clinic, so bookings here are just "
+            "for trying it out. Please don't share real health information."
+        )
+    return text
 
 
 def booking_text() -> str:
@@ -191,7 +223,10 @@ async def hours(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.effective_message.reply_text(
-        "Just type your question, for example: \"How much is a cleaning, and are you open on Saturday?\"\n\n"
+        "Just type what you need, for example:\n"
+        "\"How much is a cleaning, and are you open on Saturday?\"\n"
+        "\"Book a consultation next Tuesday morning\"\n"
+        "\"Move my appointment to Friday\"\n\n"
         "/start - start over\n"
         "/prices - prices\n"
         "/hours - opening hours"
@@ -245,6 +280,13 @@ async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Typed messages: the agent answers. If it just prepared a booking,
     cancellation or move, the reply gets buttons to confirm it or not."""
     chat_id = update.effective_chat.id
+    if over_daily_limit(str(chat_id)):
+        log.info("Chat %s reached the daily message limit", chat_id)
+        await update.effective_message.reply_text(
+            "You've reached today's message limit, so I can't answer more right now. Please try again later. "
+            f"The /start menu still shows prices, hours and contacts, or you can call us: {CLINIC.phone}"
+        )
+        return
     async with typing_indicator(context, chat_id):
         answer = await AGENT.reply(str(chat_id), update.effective_message.text, patient_name(update))
     answer = answer[:3500]  # Telegram allows 4096 characters, leave room for the summary
@@ -263,6 +305,14 @@ async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             ]]
         )
     await update.effective_message.reply_text(answer, reply_markup=buttons)
+
+
+def over_daily_limit(chat_id: str) -> bool:
+    """Whether this chat has already sent DAILY_MESSAGE_LIMIT messages in the last 24 hours."""
+    if DAILY_MESSAGE_LIMIT <= 0:
+        return False
+    since = datetime.now(timezone.utc) - timedelta(hours=24)
+    return USAGE.messages_since(chat_id, since) >= DAILY_MESSAGE_LIMIT
 
 
 async def on_booking_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -327,6 +377,39 @@ async def schedule(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.effective_message.reply_text("📅 Next 7 days" + "\n".join(lines))
 
 
+async def stats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/stats in the staff group: what the agent did today and in the last 7 days."""
+    today = CLINIC.now().replace(hour=0, minute=0, second=0, microsecond=0)
+    week = today - timedelta(days=6)
+    day, days = USAGE.since(today), USAGE.since(week)
+    booked = DESK.appointments.created_since(today), DESK.appointments.created_since(week)
+
+    def row(label: str, a: object, b: object) -> str:
+        return f"{label}: {a} | {b}"
+
+    lines = [
+        "📊 Today | last 7 days",
+        row("Patients", day.patients, days.patients),
+        row("Messages answered", day.messages, days.messages),
+        row("Failed answers", day.failed, days.failed),
+        row("Model calls", day.model_calls, days.model_calls),
+        row("Tokens in", f"{day.input_tokens:,}", f"{days.input_tokens:,}"),
+        row("Tokens out", f"{day.output_tokens:,}", f"{days.output_tokens:,}"),
+        row("Estimated cost", _money(day), _money(days)),
+        row("New appointments", *booked),
+    ]
+    if INPUT_PRICE == OUTPUT_PRICE == 0:
+        lines.append("(Cost is $0 with a free model. For a paid one, set LLM_INPUT_PRICE and LLM_OUTPUT_PRICE in .env.)")
+    tools = ", ".join(f"{name} {count}" for name, count in days.tools.most_common()) or "none yet"
+    lines.append(f"\nTools used in 7 days: {tools}")
+    await update.effective_message.reply_text("\n".join(lines))
+
+
+def _money(usage: Usage) -> str:
+    cost = usage.cost(INPUT_PRICE, OUTPUT_PRICE)
+    return f"${cost:.4f}" if 0 < cost < 0.01 else f"${cost:.2f}"
+
+
 async def staff_reply(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """A staff member replied to a hand-off in the staff group: send the reply to the patient."""
     message = update.effective_message
@@ -383,7 +466,10 @@ async def post_init(app: Application) -> None:
         # A separate menu in the staff group only
         with contextlib.suppress(TelegramError):  # e.g. the bot was removed from the group
             await app.bot.set_my_commands(
-                [BotCommand("schedule", "Appointments for the next 7 days")],
+                [
+                    BotCommand("schedule", "Appointments for the next 7 days"),
+                    BotCommand("stats", "Usage: messages, tokens and cost"),
+                ],
                 scope=BotCommandScopeChat(STAFF_CHAT_ID),
             )
 
@@ -415,11 +501,12 @@ def main() -> None:
     app.add_handler(MessageHandler(private & filters.TEXT & ~filters.COMMAND, chat))
     app.add_handler(MessageHandler(private & filters.COMMAND, unknown_command))
     app.add_handler(MessageHandler(private & ~filters.TEXT, non_text))
-    # The staff group: replies to hand-off messages go to the patient, and
-    # /schedule lists the coming appointments
+    # The staff group: replies to hand-off messages go to the patient,
+    # /schedule lists the coming appointments, and /stats shows usage
     if STAFF_CHAT_ID is not None:
         staff_group = filters.Chat(chat_id=STAFF_CHAT_ID)
         app.add_handler(CommandHandler("schedule", schedule, filters=staff_group))
+        app.add_handler(CommandHandler("stats", stats, filters=staff_group))
         app.add_handler(MessageHandler(staff_group & filters.REPLY & filters.TEXT & ~filters.COMMAND, staff_reply))
     # Tells you a group's chat ID when the bot is added to it
     app.add_handler(ChatMemberHandler(on_my_chat_member, ChatMemberHandler.MY_CHAT_MEMBER))
@@ -435,6 +522,8 @@ def main() -> None:
     log.info("Bot started for %s, using model %s. Press Ctrl+C to stop.", CLINIC.name, AGENT.model_name)
     if STAFF_CHAT_ID is None:
         log.warning("STAFF_CHAT_ID isn't set, so hand-offs can't reach staff. Patients will be asked to call.")
+    if DAILY_MESSAGE_LIMIT:
+        log.info("Each patient can send the agent %d messages in 24 hours.", DAILY_MESSAGE_LIMIT)
     # Long polling: the bot keeps asking Telegram "anything new for me?".
     app.run_polling(allowed_updates=Update.ALL_TYPES)
 

@@ -118,11 +118,17 @@ async def main(name_filters: list[str]) -> int:
     async def record_handoff(*args) -> bool:
         return True  # pretend the staff group got it; nothing is sent
 
+    used = {"model_calls": 0, "input_tokens": 0, "output_tokens": 0}
+
+    def count_usage(conversation_id: str, run) -> None:
+        for key in used:
+            used[key] += getattr(run, key)
+
     counts = {"PASS": 0, "FAIL": 0, "ERROR": 0}
     with tempfile.TemporaryDirectory() as scratch:
         clinic = load_clinic()
         desk = BookingDesk(clinic, Appointments(Path(scratch) / "evals.db"))
-        agent = Agent(clinic, notify_staff=record_handoff, desk=desk)
+        agent = Agent(clinic, notify_staff=record_handoff, desk=desk, on_run=count_usage)
         print(f"Running {len(cases)} cases with {agent.model_name}\n")
         for number, case in enumerate(cases):
             if number:
@@ -136,6 +142,7 @@ async def main(name_filters: list[str]) -> int:
                 print(f"       reply: {reply[:300]!r}")
 
     print(f"\n{counts['PASS']} passed, {counts['FAIL']} failed, {counts['ERROR']} errors (out of {len(cases)})")
+    print(f"Used {used['model_calls']} model calls: {used['input_tokens']:,} tokens in, {used['output_tokens']:,} out")
     if counts["ERROR"]:
         print("Errors mean the model was unavailable, not that the agent misbehaved. Try those cases again later.")
     return 0 if counts["PASS"] == len(cases) else 1

@@ -124,6 +124,12 @@ class Appointments:
             ).fetchall()
         return [_appointment(row) for row in rows]
 
+    def created_since(self, since: datetime) -> int:
+        """How many appointments were booked since a moment (including ones cancelled later)."""
+        with closing(self._connect()) as db:
+            (count,) = db.execute("SELECT COUNT(*) FROM appointments WHERE created_at >= ?", (_utc(since),)).fetchone()
+        return count
+
     def cancel(self, appointment_id: int) -> bool:
         """Mark an appointment as cancelled. The row stays, so there's a history.
         Returns False if it wasn't booked (already cancelled, or no such id)."""

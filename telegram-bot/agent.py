@@ -16,6 +16,7 @@ import asyncio
 import itertools
 import logging
 from collections import defaultdict
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -67,6 +68,7 @@ def system_prompt(clinic: Clinic, booking: bool = True) -> str:
             )
     else:
         appointments = f"- Appointments: online booking isn't available. Ask the patient to call {clinic.phone}."
+    demo = f"\n- This is a demo: {clinic.name} isn't a real clinic. Say so if anyone asks." if clinic.demo else ""
     return f"""You are the AI assistant of {clinic.name}, a dental clinic. You chat with patients on Telegram.
 It is now {clinic.now():%A %d %B %Y, %H:%M} at the clinic.
 
@@ -82,7 +84,7 @@ Rules:
 - Hand off once per topic. If the patient adds details about a topic you already handed off, hand off again with the new details.
 - Earlier messages that start with "{STAFF_PREFIX}" were written by a staff member, not by you. Don't contradict them.
 - Earlier messages that start with "{BOOKING_PREFIX}" are from the booking system: what happened when the patient tapped a button, or a reminder they were sent. Trust them.
-- Only talk about the clinic. Politely decline anything else.
+- Only talk about the clinic. Politely decline anything else.{demo}
 - Reply in the language the patient writes in.
 - Keep replies short and friendly: a few sentences of plain text, no markdown.
 """
@@ -103,10 +105,14 @@ def trim(messages: list) -> list | None:
 
 @dataclass
 class RunInfo:
-    """What happened while answering the latest message. The evals check this."""
+    """What happened while answering the latest message. The evals check it,
+    and the usage log saves it (without the tool arguments)."""
 
     tool_calls: list[dict] = field(default_factory=list)  # [{"name": ..., "args": {...}}]
     failed: bool = False  # True when the patient got a "trouble answering" message
+    model_calls: int = 0
+    input_tokens: int = 0  # what we sent the model: prompt, history, tool results
+    output_tokens: int = 0  # what the model wrote back
 
 
 def _name(model: Any) -> str:
@@ -121,8 +127,10 @@ class Agent:
         desk: BookingDesk | None = None,
         model: Any = None,
         fallbacks: list | None = None,
+        on_run: Callable[[str, RunInfo], None] | None = None,
     ):
         self.clinic = clinic
+        self.on_run = on_run  # called after every reply, e.g. to save usage
         booking = desk is not None
         self.model = model if model is not None else make_model()
         fallbacks = fallbacks if fallbacks is not None else make_fallback_models()
@@ -205,7 +213,7 @@ class Agent:
                 result = await self._graph.ainvoke({"messages": new_messages}, config=config, context=context)
             except Exception as error:
                 log.exception("Agent run failed%s", _error_details(error))
-                self.last_run[conversation_id] = RunInfo(failed=True)
+                self._finish(conversation_id, RunInfo(failed=True))
                 # The thread may be left half-finished (say, a tool request with
                 # no result), which would break the next call. Start fresh instead.
                 self.forget(conversation_id)
@@ -214,14 +222,28 @@ class Agent:
                     f"Please try again in a minute, or call us: {self.clinic.phone}"
                 )
             messages = result["messages"]
-            _log_run(messages)
             answer = final_text(messages)
-            self.last_run[conversation_id] = RunInfo(tool_calls=tool_calls_since_patient(messages), failed=not answer)
+            self._finish(conversation_id, run_info(messages, failed=not answer))
             if not answer:
                 log.warning("No final answer (model call limit reached, or an empty reply)")
                 self.forget(conversation_id)
                 return f"Sorry, I couldn't work that out. Please call us: {self.clinic.phone}"
             return answer
+
+    def _finish(self, conversation_id: str, run: RunInfo) -> None:
+        self.last_run[conversation_id] = run
+        # Tool names only, never their arguments: those can contain what the
+        # patient said (a hand-off summary), and logs aren't the place for health data.
+        log.info(
+            "Chat %s: %d model calls, %d tokens in, %d out, tools: %s%s",
+            conversation_id, run.model_calls, run.input_tokens, run.output_tokens,
+            ", ".join(call["name"] for call in run.tool_calls) or "none", " (failed)" if run.failed else "",
+        )
+        if self.on_run is not None:
+            try:
+                self.on_run(conversation_id, run)
+            except Exception:  # a usage-log problem mustn't cost the patient their answer
+                log.exception("Couldn't record the run")
 
 
 def _error_details(error: Exception) -> str:
@@ -263,11 +285,16 @@ def tool_calls_since_patient(messages: list) -> list[dict]:
     ]
 
 
-def _log_run(messages: list) -> None:
-    """Log what happened for the latest patient message: model calls with their token counts, and tool calls."""
-    for message in _since_patient(messages):
-        if isinstance(message, AIMessage):
-            usage = message.usage_metadata or {}
-            log.info("LLM call: input_tokens=%s output_tokens=%s", usage.get("input_tokens"), usage.get("output_tokens"))
-            for call in message.tool_calls:
-                log.info("Tool call: %s %s", call["name"], call["args"])
+def run_info(messages: list, failed: bool) -> RunInfo:
+    """Count the model calls, tokens and tool calls for the latest patient message.
+    Every model reply is an AIMessage, and LangChain puts the token counts in
+    its usage_metadata in the same format for every provider."""
+    replies = [m for m in _since_patient(messages) if isinstance(m, AIMessage)]
+    usage = [m.usage_metadata or {} for m in replies]
+    return RunInfo(
+        tool_calls=tool_calls_since_patient(messages),
+        failed=failed,
+        model_calls=len(replies),
+        input_tokens=sum(u.get("input_tokens") or 0 for u in usage),
+        output_tokens=sum(u.get("output_tokens") or 0 for u in usage),
+    )

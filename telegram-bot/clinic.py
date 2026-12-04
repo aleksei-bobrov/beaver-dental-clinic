@@ -57,6 +57,7 @@ class Clinic:
     hours: dict[str, tuple[time, time] | None]  # None means closed that day
     services: tuple[Service, ...]
     booking: BookingRules = BookingRules()
+    demo: bool = False  # a made-up clinic for showing the bot to people
 
     def find_service(self, name: str) -> Service | None:
         """Match a service by name, ignoring case. A unique partial match also
@@ -138,6 +139,7 @@ def load_clinic(path: Path = CONFIG_PATH) -> Clinic:
                 for s in raw["services"]
             ),
             booking=_parse_booking(raw.get("booking") or {}),
+            demo=raw.get("demo") is True,
         )
     # ZoneInfoNotFoundError is a kind of KeyError, so it has to be checked first
     except ZoneInfoNotFoundError:
