@@ -1,7 +1,9 @@
 """
-Clinic AI agent, step 4: typed messages go to the LLM agent, and medical
-questions and complaints are handed off to staff in a Telegram group.
-The buttons stay as instant shortcuts that don't use the LLM.
+Clinic AI agent on Telegram. Typed messages go to the LLM agent, which answers
+questions, books, moves and cancels appointments (the patient confirms each
+change with a button), and hands medical questions and complaints off to staff
+in a Telegram group. Reminders go out automatically before each appointment.
+The menu buttons stay as instant shortcuts that don't use the LLM.
 
 Run it:
     1. Copy .env.example to .env and fill in the Telegram token and the LLM settings.
@@ -20,7 +22,7 @@ from pathlib import Path
 from dotenv import load_dotenv
 from telegram import BotCommand, BotCommandScopeChat, InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.constants import ChatAction
-from telegram.error import BadRequest, TelegramError
+from telegram.error import BadRequest, Forbidden, TelegramError
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -287,6 +289,27 @@ async def on_booking_button(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         await post_to_staff(outcome.staff_message)
 
 
+async def send_reminders(context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Runs every minute and sends the reminders that are due. The database
+    says what's due, so no reminder is lost when the bot restarts, and moved
+    or cancelled appointments need no extra work."""
+    for appointment in DESK.due_reminders():
+        reminder = DESK.reminder(appointment)
+        try:
+            await context.bot.send_message(chat_id=int(appointment.patient_id), text=reminder.patient_message)
+        except (Forbidden, BadRequest, ValueError) as error:
+            # The patient blocked the bot or the chat is gone: trying again won't help
+            log.warning("Couldn't send the reminder for appointment %s: %s", appointment.id, error)
+        except TelegramError as error:
+            # Probably the network: leave it due, so the next run tries again
+            log.warning("Reminder for appointment %s failed, will retry: %s", appointment.id, error)
+            continue
+        else:
+            AGENT.add_booking_note(appointment.patient_id, reminder.agent_note)
+            log.info("Sent the reminder for appointment %s", appointment.id)
+        DESK.appointments.clear_reminder(appointment)
+
+
 async def schedule(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """/schedule in the staff group: appointments for the next 7 days."""
     now = CLINIC.now()
@@ -400,6 +423,14 @@ def main() -> None:
         app.add_handler(MessageHandler(staff_group & filters.REPLY & filters.TEXT & ~filters.COMMAND, staff_reply))
     # Tells you a group's chat ID when the bot is added to it
     app.add_handler(ChatMemberHandler(on_my_chat_member, ChatMemberHandler.MY_CHAT_MEMBER))
+
+    # Reminders: check every minute, starting 10 seconds after startup
+    if CLINIC.booking.reminder_hours > 0:
+        if app.job_queue is None:
+            log.warning("Reminders are off: install python-telegram-bot[job-queue] (it's in requirements.txt)")
+        else:
+            app.job_queue.run_repeating(send_reminders, interval=60, first=10)
+            log.info("Reminders go out %g hours before each appointment.", CLINIC.booking.reminder_hours)
 
     log.info("Bot started for %s, using model %s. Press Ctrl+C to stop.", CLINIC.name, AGENT.model_name)
     if STAFF_CHAT_ID is None:

@@ -60,6 +60,11 @@ def system_prompt(clinic: Clinic, booking: bool = True) -> str:
             "cancelled or moved before that. Appointment ids are for the tools only, don't show them. "
             "If a tool says it's too late to change online, give them the phone number."
         )
+        if clinic.booking.reminder_hours > 0:
+            appointments += (
+                f"\n- Patients automatically get a reminder in this chat {clinic.booking.reminder_hours:g} hours "
+                "before each appointment."
+            )
     else:
         appointments = f"- Appointments: online booking isn't available. Ask the patient to call {clinic.phone}."
     return f"""You are the AI assistant of {clinic.name}, a dental clinic. You chat with patients on Telegram.
@@ -76,7 +81,7 @@ Rules:
 - If someone complains or is unhappy, apologise briefly and hand off to staff.
 - Hand off once per topic. If the patient adds details about a topic you already handed off, hand off again with the new details.
 - Earlier messages that start with "{STAFF_PREFIX}" were written by a staff member, not by you. Don't contradict them.
-- Earlier messages that start with "{BOOKING_PREFIX}" say what happened when the patient tapped a button to confirm or keep things as they were. Trust them.
+- Earlier messages that start with "{BOOKING_PREFIX}" are from the booking system: what happened when the patient tapped a button, or a reminder they were sent. Trust them.
 - Only talk about the clinic. Politely decline anything else.
 - Reply in the language the patient writes in.
 - Keep replies short and friendly: a few sentences of plain text, no markdown.
@@ -171,7 +176,7 @@ class Agent:
         self._note(conversation_id, f"{STAFF_PREFIX} {text}")
 
     def add_booking_note(self, conversation_id: str, text: str) -> None:
-        """The patient tapped Confirm or Cancel on a booking."""
+        """News from the booking system: a button the patient tapped, or a reminder they were sent."""
         self._note(conversation_id, f"{BOOKING_PREFIX} {text}")
 
     def _note(self, conversation_id: str, text: str) -> None:

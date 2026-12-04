@@ -31,6 +31,8 @@ booking:
   days_ahead: 14          # how far ahead patients can book
   breaks: ["13:00-14:00"] # times nobody can book, every open day
   change_notice_hours: 2  # can't cancel or move online less than 2 hours before
+  reminder_hours: 24      # patients get a reminder 24 hours before (0 = no reminders).
+                          # Whole days (24, 48) keep reminders inside opening hours.
 
 # duration_min is how long the appointment blocks the calendar
 services:

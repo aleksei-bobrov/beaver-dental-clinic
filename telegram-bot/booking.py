@@ -1,6 +1,7 @@
 """
 The booking desk: finds free times, prepares bookings, cancellations and moves,
-and carries them out when the patient taps the confirm button.
+carries them out when the patient taps the confirm button, and says which
+reminders are due.
 
 The agent's tools can only prepare. Carrying out only happens from the button
 in bot.py, so nothing changes unless the patient says so.
@@ -223,6 +224,7 @@ class BookingDesk:
             appointment = self.appointments.book(
                 proposal.conversation_id, proposal.patient_name, service.name,
                 proposal.starts_at, proposal.starts_at + timedelta(minutes=service.duration_min),
+                remind_at=self.reminder_time(proposal.starts_at, now),
             )
         except SlotTaken:
             raise BookingError("Sorry, someone just booked that time. Ask me for other times.") from None
@@ -252,7 +254,10 @@ class BookingDesk:
         if not self._is_free(service, proposal.starts_at, now, ignore_id=appointment.id):
             raise BookingError("Sorry, that new time is no longer available. Ask me for other times.")
         try:
-            self.appointments.move(appointment.id, proposal.starts_at, proposal.starts_at + timedelta(minutes=service.duration_min))
+            self.appointments.move(
+                appointment.id, proposal.starts_at, proposal.starts_at + timedelta(minutes=service.duration_min),
+                remind_at=self.reminder_time(proposal.starts_at, now),  # a new time gets a new reminder
+            )
         except SlotTaken:
             raise BookingError("Sorry, someone just booked that time. Ask me for other times.") from None
         log.info("Moved appointment %s for chat %s", appointment.id, proposal.conversation_id)
@@ -262,6 +267,31 @@ class BookingDesk:
             patient_message=f"✅ Moved: {new}.",
             agent_note=f"Moved from {old} to: {new}.",
             staff_message=f"🔁 Appointment moved\n{service.name}\nFrom: {old}\nTo: {self._when(proposal.starts_at)}\nPatient: {appointment.patient_name}",
+        )
+
+    # --- Reminders (sent by bot.py every minute) ---------------------------------
+    def reminder_time(self, starts_at: datetime, now: datetime) -> datetime | None:
+        """When to remind the patient, or None if that moment has already
+        passed (booked at short notice) or reminders are off."""
+        hours = self.clinic.booking.reminder_hours
+        if hours <= 0:
+            return None
+        remind_at = starts_at - timedelta(hours=hours)
+        return remind_at if remind_at > now else None
+
+    def due_reminders(self) -> list[Appointment]:
+        return self.appointments.due_reminders(self.clinic.now())
+
+    def reminder(self, appointment: Appointment) -> Outcome:
+        service = _service_of(appointment)
+        summary = self.describe(service.name, appointment.starts_at, service.duration_min)
+        if self._changeable(appointment, self.clinic.now()):
+            change = "Need to cancel or move it? Just tell me here."
+        else:
+            change = f"Need to change it? Please call us: {self.clinic.phone}"
+        return Outcome(
+            patient_message=f"⏰ Reminder from {self.clinic.name}\n{summary}\nAddress: {self.clinic.address}\n\n{change}",
+            agent_note=f"Sent the patient a reminder about: {summary}.",
         )
 
     # --- Helpers ---------------------------------------------------------------

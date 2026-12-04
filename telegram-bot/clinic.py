@@ -44,6 +44,7 @@ class BookingRules:
     days_ahead: int = 14
     breaks: tuple[tuple[time, time], ...] = ()
     change_notice_hours: float = 2  # patients can't cancel or move online closer than this
+    reminder_hours: float = 24  # patients get a reminder this long before; 0 turns reminders off
 
 
 @dataclass(frozen=True)
@@ -157,8 +158,10 @@ def _parse_booking(raw: dict) -> BookingRules:
             span for span in (_parse_hours("booking.breaks", b) for b in raw.get("breaks") or []) if span
         ),
         change_notice_hours=float(raw.get("change_notice_hours", defaults.change_notice_hours)),
+        reminder_hours=float(raw.get("reminder_hours", defaults.reminder_hours)),
     )
-    if rules.slot_step_min <= 0 or min(rules.days_ahead, rules.min_notice_hours, rules.change_notice_hours) < 0:
+    numbers = (rules.days_ahead, rules.min_notice_hours, rules.change_notice_hours, rules.reminder_hours)
+    if rules.slot_step_min <= 0 or min(numbers) < 0:
         raise ValueError("clinic.yaml: booking.slot_step_min must be positive, and the other booking numbers can't be negative")
     return rules
 
