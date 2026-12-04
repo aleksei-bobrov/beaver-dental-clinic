@@ -1,12 +1,12 @@
 # Beaver Dental Clinic: an AI receptionist on Telegram
 
-[![tests](https://github.com/YOUR_GITHUB_NAME/beaver-dental-clinic/actions/workflows/tests.yml/badge.svg)](https://github.com/YOUR_GITHUB_NAME/beaver-dental-clinic/actions/workflows/tests.yml)
+[![tests](https://github.com/aleksei-bobrov/beaver-dental-clinic/actions/workflows/tests.yml/badge.svg)](https://github.com/aleksei-bobrov/beaver-dental-clinic/actions/workflows/tests.yml)
 
 Clinics and salons miss messages after hours. This is an AI agent that answers their patients on
 Telegram at any time: it knows the prices and opening hours, books, moves and cancels appointments,
 sends reminders, and hands medical questions and complaints to a person.
 
-**Try it:** [t.me/YOUR_BOT_USERNAME](https://t.me/YOUR_BOT_USERNAME). The clinic is made up, so book whatever you like.
+**Try it:** [t.me/@beaverdentalclinicbot](https://t.me/@beaverdentalclinicbot). The clinic is made up, so book whatever you like.
 
 <!-- Demo video: record a short booking on your phone, then edit this file on GitHub and drag the video here. -->
 
@@ -132,7 +132,7 @@ cd telegram-bot
 You need Python 3.11 or newer, a Telegram bot token from [@BotFather](https://t.me/BotFather) and an [OpenRouter](https://openrouter.ai) API key. Free models work.
 
 ```bash
-git clone https://github.com/YOUR_GITHUB_NAME/beaver-dental-clinic.git
+git clone https://github.com/aleksei-bobrov/beaver-dental-clinic.git
 cd beaver-dental-clinic/telegram-bot
 python3 -m venv .venv
 .venv/bin/pip install -r requirements.txt
