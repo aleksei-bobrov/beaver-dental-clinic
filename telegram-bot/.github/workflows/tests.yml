@@ -1,0 +1,24 @@
+# Runs the unit tests on GitHub for every push and pull request.
+# The result shows as a check mark next to each commit, and as the README badge.
+name: tests
+
+on: [push, pull_request]
+
+permissions:
+  contents: read  # this job only reads the code
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: telegram-bot
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"  # the same as the server
+          cache: pip
+          cache-dependency-path: telegram-bot/requirements*.txt
+      - run: pip install -r requirements-dev.txt
+      - run: pytest
