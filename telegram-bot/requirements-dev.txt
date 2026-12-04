@@ -1,0 +1,4 @@
+# Everything the bot needs, plus the test runner:
+#   .venv/bin/pip install -r requirements-dev.txt
+-r requirements.txt
+pytest>=8

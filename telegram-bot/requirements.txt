@@ -1,6 +1,6 @@
 # Needs Python 3.11 or newer (LangChain's requirement)
 
-# The [job-queue] extra adds the scheduler we'll use later for appointment reminders
+# Telegram. The [job-queue] extra adds the scheduler that sends reminders.
 python-telegram-bot[job-queue]>=22.8,<23
 python-dotenv>=1.0
 # Reads clinic.yaml
